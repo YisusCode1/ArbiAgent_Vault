@@ -486,6 +486,9 @@ export const VaultView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Stellar -> Arbitrum CCTP Bridge */}
+      <BridgeTransferPanel />
     </div>
   );
 };

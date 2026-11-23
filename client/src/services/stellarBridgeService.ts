@@ -17,7 +17,7 @@ const USDC_CONTRACT_ID = import.meta.env.VITE_STELLAR_USDC_CONTRACT_ID || "CBIEL
 const ARBITRUM_DOMAIN_ID = Number(import.meta.env.VITE_ARBITRUM_DOMAIN_ID || 3);
 const IRIS_API_URL = import.meta.env.VITE_CIRCLE_IRIS_API_URL || "https://iris-api-sandbox.circle.com";
 const ARBITRUM_MESSAGE_TRANSMITTER = import.meta.env.VITE_ARBITRUM_MESSAGE_TRANSMITTER || "0xaCF1ceeF35caAc005e15888dDb8A3515C41B4872";
-const STELLAR_SNAP_ID = "npm:@metamask/stellar-snap";
+const STELLAR_SNAP_ID = "npm:stellar-snap";
 
 export function evmAddressToBytes32(evmAddress: string): Uint8Array {
   const cleanHex = evmAddress.trim().replace(/^0x/i, "");
@@ -36,7 +36,7 @@ export async function connectStellarSnap(): Promise<string> {
   await eth.request({ method: "wallet_requestSnaps", params: { [STELLAR_SNAP_ID]: {} } });
   const res = await eth.request({
     method: "wallet_invokeSnap",
-    params: { snapId: STELLAR_SNAP_ID, request: { method: "getAddress", params: { network: "testnet" } } },
+    params: { snapId: STELLAR_SNAP_ID, request: { method: "getAddress", params: { testnet: true } } },
   });
   return typeof res === "string" ? res : res?.address;
 }
@@ -80,7 +80,7 @@ export async function buildAndSubmitBridgeTx(
         new Address(stellarSender).toScVal(),
         nativeToScVal(amountStroops, { type: "i128" }),
         nativeToScVal(ARBITRUM_DOMAIN_ID, { type: "u32" }),
-        nativeToScVal(Buffer.from(recipientBytes), { type: "bytes" }),
+        nativeToScVal(recipientBytes, { type: "bytes" }),
         new Address(USDC_CONTRACT_ID).toScVal()
       )
     )
@@ -95,7 +95,7 @@ export async function buildAndSubmitBridgeTx(
     method: "wallet_invokeSnap",
     params: {
       snapId: STELLAR_SNAP_ID,
-      request: { method: "signTransaction", params: { transaction: prepared.toXDR(), network: "testnet" } },
+      request: { method: "signTransaction", params: { transaction: prepared.toXDR(), testnet: true } },
     },
   });
 

@@ -45,13 +45,13 @@ export async function depositForBurn(
   })
     .addOperation(
       bridge.call(
-        'deposit_for_burn',
-        new Address(TOKEN_MESSENGER_ID).toScVal(),
+        "deposit_for_burn",
         new Address(stellarSender).toScVal(),
-        nativeToScVal(amountBaseUnits, { type: 'i128' }),
-        nativeToScVal(ARBITRUM_DOMAIN_ID, { type: 'u32' }),
-        nativeToScVal(Buffer.from(recipientBytes), { type: 'bytes' }),
-        new Address(USDC_CONTRACT_ID).toScVal()
+        nativeToScVal(amountBaseUnits, { type: "i128" }),
+        nativeToScVal(ARBITRUM_DOMAIN_ID, { type: "u32" }),
+        nativeToScVal(recipientBytes, { type: "bytes" }),
+        new Address(USDC_CONTRACT_ID).toScVal(),
+        new Address(TOKEN_MESSENGER_ID).toScVal()
       )
     )
     .setTimeout(60)
@@ -66,10 +66,10 @@ export async function depositForBurn(
   const signedXdr = await ethereum.request({
     method: 'wallet_invokeSnap',
     params: {
-      snapId: 'npm:@metamask/stellar-snap',
+      snapId: 'npm:stellar-snap',
       request: {
         method: 'signTransaction',
-        params: { transaction: prepared.toXDR(), network: 'testnet' },
+        params: { transaction: prepared.toXDR(), testnet: true },
       },
     },
   });
