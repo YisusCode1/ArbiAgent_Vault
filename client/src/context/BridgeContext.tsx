@@ -117,21 +117,18 @@ export const BridgeProvider: React.FC<{ children: ReactNode }> = ({ children }) 
       );
 
       setTxHash(burnResult.txHash);
-      const fallbackMessageHash = ethers.keccak256(
-        ethers.toUtf8Bytes(`stellar:${burnResult.txHash}`)
-      );
-      setMessageHash(fallbackMessageHash);
+      setMessageHash(burnResult.txHash);
 
       setStatus("attesting");
-      const attestation = await fetchCctpAttestation(fallbackMessageHash);
+      const attestation = await fetchCctpAttestation(burnResult.txHash);
 
-      setStatus("claiming");
-      if (attestation.status !== "complete" || attestation.attestation === "0x") {
-        console.warn("[CCTP] Attestation no disponible en Iris sandbox; continuando en modo testnet fallback.");
+      if (attestation.status !== "complete" || !attestation.message || attestation.attestation === "0x") {
+        throw new Error("Circle aún no ha firmado la attestation CCTP V2. Verifica la TX en Stellar Expert y reintenta en 1 minuto.");
       }
 
-      const messageHex = ethers.hexlify(ethers.toUtf8Bytes(burnResult.txHash));
-      const claimed = await claimUsdcOnArbitrum(messageHex, attestation.attestation);
+      setMessageHash(attestation.messageHash);
+      setStatus("claiming");
+      const claimed = await claimUsdcOnArbitrum(attestation.message, attestation.attestation);
       setArbitrumTxHash(claimed.arbitrumTxHash);
 
       setStatus("depositing");
