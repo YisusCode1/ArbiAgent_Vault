@@ -11,7 +11,7 @@ import { fetchCctpAttestation } from "../services/cctpRelayerService";
 import { ethers } from "ethers";
 import { Web3Service } from "../services/web3Service";
 
-const BRIDGE_CONTRACT_ID = import.meta.env.VITE_BRIDGE_CONTRACT_ID || 'CD2JE4VYB45A7YHDIODCRGZYUPGPPXCWQBH46I7MQBV3UAM6FRYGWXLG';
+const BRIDGE_CONTRACT_ID = import.meta.env.VITE_BRIDGE_CONTRACT_ID || 'CDBHTZKAHSOUKGURLV4KV2M63PXJNYI7L4VT75W46BVXCGCGLB7KYBOI';
 
 export interface BridgeContextType extends BridgeState {
   isRefreshingBalance: boolean;
