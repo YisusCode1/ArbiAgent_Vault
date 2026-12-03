@@ -172,7 +172,17 @@ export async function claimUsdcOnArbitrum(
   const domain = Number(await transmitter.localDomain());
 
   if (attestationHex && attestationHex !== "0x") {
-    const tx = await transmitter.receiveMessage(messageHex, attestationHex);
+    const feeData = await provider.getFeeData();
+    const floor = ethers.parseUnits("0.1", "gwei");
+    const estimatedMax = (feeData.maxFeePerGas ?? feeData.gasPrice ?? floor) * 2n;
+    const maxFeePerGas = estimatedMax > floor ? estimatedMax : floor;
+    const rawPriority = feeData.maxPriorityFeePerGas ?? 0n;
+    const maxPriorityFeePerGas = rawPriority > maxFeePerGas ? maxFeePerGas : rawPriority;
+
+    const tx = await transmitter.receiveMessage(messageHex, attestationHex, {
+      maxFeePerGas,
+      maxPriorityFeePerGas,
+    });
     const receipt = await tx.wait();
     return { arbitrumTxHash: receipt.hash, verifiedDomain: domain };
   }
