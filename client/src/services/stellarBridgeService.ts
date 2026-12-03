@@ -19,6 +19,26 @@ const IRIS_API_URL = import.meta.env.VITE_CIRCLE_IRIS_API_URL || "https://iris-a
 const ARBITRUM_MESSAGE_TRANSMITTER = import.meta.env.VITE_ARBITRUM_MESSAGE_TRANSMITTER || "0xaCF1ceeF35caAc005e15888dDb8A3515C41B4872";
 const STELLAR_SNAP_ID = "npm:stellar-snap";
 
+function toSnapCompatibleXDR(txXdr: string): string {
+  try {
+    const env = xdr.TransactionEnvelope.fromXDR(txXdr, "base64");
+    if (env.switch().name === "envelopeTypeTx") {
+      const txExt = env.v1().tx().ext();
+      if (txExt.switch() === 1) {
+        const sorobanData = txExt.sorobanData();
+        if (sorobanData.ext().switch() === 1) {
+          console.warn("[StellarSnap] Downgrading SorobanTransactionDataExt v1 -> v0", sorobanData.ext().value());
+          sorobanData.ext(new xdr.SorobanTransactionDataExt(0));
+        }
+      }
+    }
+    return env.toXDR("base64");
+  } catch (err) {
+    console.warn("[StellarSnap] No se pudo normalizar XDR:", err);
+    return txXdr;
+  }
+}
+
 export function evmAddressToBytes32(evmAddress: string): Uint8Array {
   const cleanHex = evmAddress.trim().replace(/^0x/i, "");
   if (cleanHex.length !== 40) throw new Error("Direccion EVM invalida (debe tener 20 bytes).");
@@ -69,7 +89,7 @@ export async function buildAndSubmitBridgeTx(
   const server = new rpc.Server(STELLAR_RPC_URL);
   const source = await server.getAccount(stellarSender);
   const bridge = new Contract(BRIDGE_CONTRACT_ID);
-  const amountStroops = BigInt(Math.round( parseFloat(amountUsdc) * 1e7 ));
+  const amountStroops = BigInt(Math.round(parseFloat(amountUsdc) * 1e7));
   const recipientBytes = evmAddressToBytes32(evmRecipient);
 
   const tx = new TransactionBuilder(source, { fee: "100000", networkPassphrase: NETWORK_PASSPHRASE })
@@ -90,12 +110,13 @@ export async function buildAndSubmitBridgeTx(
   const prepared = await server.prepareTransaction(tx);
   if (onSigning) onSigning();
 
+  const xdrForSnap = toSnapCompatibleXDR(prepared.toXDR());
   const eth = (window as any).ethereum;
   const signedXdr = await eth.request({
     method: "wallet_invokeSnap",
     params: {
       snapId: STELLAR_SNAP_ID,
-      request: { method: "signTransaction", params: { transaction: prepared.toXDR(), testnet: true } },
+      request: { method: "signTransaction", params: { transaction: xdrForSnap, testnet: true } },
     },
   });
 

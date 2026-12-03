@@ -4,6 +4,7 @@ import {
   nativeToScVal,
   rpc,
   TransactionBuilder,
+  xdr,
 } from '@stellar/stellar-sdk';
 
 const STELLAR_RPC_URL = import.meta.env.VITE_STELLAR_RPC_URL || 'https://soroban-testnet.stellar.org';
@@ -11,6 +12,26 @@ const NETWORK_PASSPHRASE = import.meta.env.VITE_STELLAR_NETWORK_PASSPHRASE || 'T
 const TOKEN_MESSENGER_ID = import.meta.env.VITE_STELLAR_TOKEN_MESSENGER_ID || 'CD6DGLSQNOVDMDPUWDHWMLW3TFKIJ44WZK3KJF4IVXJZ76BDA5TTN7IP';
 const USDC_CONTRACT_ID = import.meta.env.VITE_STELLAR_USDC_CONTRACT_ID || 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
 const ARBITRUM_DOMAIN_ID = Number(import.meta.env.VITE_ARBITRUM_DOMAIN_ID || 3);
+
+function toSnapCompatibleXDR(txXdr: string): string {
+  try {
+    const env = xdr.TransactionEnvelope.fromXDR(txXdr, 'base64');
+    if (env.switch().name === 'envelopeTypeTx') {
+      const txExt = env.v1().tx().ext();
+      if (txExt.switch() === 1) {
+        const sorobanData = txExt.sorobanData();
+        if (sorobanData.ext().switch() === 1) {
+          console.warn('[StellarSnap] Downgrading SorobanTransactionDataExt v1 -> v0', sorobanData.ext().value());
+          sorobanData.ext(new xdr.SorobanTransactionDataExt(0));
+        }
+      }
+    }
+    return env.toXDR('base64');
+  } catch (err) {
+    console.warn('[StellarSnap] No se pudo normalizar XDR:', err);
+    return txXdr;
+  }
+}
 
 export function evmAddressToBytes32(evmAddress: string): Uint8Array {
   const cleanHex = evmAddress.trim().replace(/^0x/i, '');
@@ -63,13 +84,14 @@ export async function depositForBurn(
   const ethereum = (window as any).ethereum;
   if (!ethereum) throw new Error('MetaMask no detectado para firmar en Stellar.');
 
+  const xdrForSnap = toSnapCompatibleXDR(prepared.toXDR());
   const signedXdr = await ethereum.request({
     method: 'wallet_invokeSnap',
     params: {
       snapId: 'npm:stellar-snap',
       request: {
         method: 'signTransaction',
-        params: { transaction: prepared.toXDR(), testnet: true },
+        params: { transaction: xdrForSnap, testnet: true },
       },
     },
   });
