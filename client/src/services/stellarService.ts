@@ -15,20 +15,21 @@ const ARBITRUM_DOMAIN_ID = Number(import.meta.env.VITE_ARBITRUM_DOMAIN_ID || 3);
 
 function toSnapCompatibleXDR(txXdr: string): string {
   try {
-    const env = xdr.TransactionEnvelope.fromXDR(txXdr, 'base64');
-    if (env.switch().name === 'envelopeTypeTx') {
-      const txExt = env.v1().tx().ext();
-      if (txExt.switch() === 1) {
-        const sorobanData = txExt.sorobanData();
-        if (sorobanData.ext().switch() === 1) {
-          console.warn('[StellarSnap] Downgrading SorobanTransactionDataExt v1 -> v0', sorobanData.ext().value());
-          sorobanData.ext(new xdr.SorobanTransactionDataExt(0));
-        }
-      }
+    const env: any = xdr.TransactionEnvelope.fromXDR(txXdr, "base64");
+    const sorobanData = env?.v1?.tx?.ext?.sorobanData;
+
+    if (sorobanData && sorobanData.ext?.type !== "v0") {
+      console.info(
+        "[StellarSnap] Downgrading SorobanTransactionDataExt:",
+        sorobanData.ext?.type,
+        "-> v0"
+      );
+      sorobanData.ext = xdr.SorobanTransactionDataExt.v0();
     }
-    return env.toXDR('base64');
+
+    return env.toXDR("base64");
   } catch (err) {
-    console.warn('[StellarSnap] No se pudo normalizar XDR:', err);
+    console.warn("[StellarSnap] No se pudo normalizar XDR:", err);
     return txXdr;
   }
 }
