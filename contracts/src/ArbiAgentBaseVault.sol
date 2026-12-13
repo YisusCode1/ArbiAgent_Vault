@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity 0.8.24;
 
 import "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
@@ -19,13 +20,16 @@ interface IAavePool {
  * @title ArbiAgentBaseVault
  * @notice Contrato base ERC-4626 para los 3 perfiles de riesgo de ArbiAgent.
  *         Aplica on-chain:
- *         - Verificacion de firmas EIP-712 del agente IA + anti-replay por nonce
+ *         - Verificacion EIP-712 del agente IA + anti-replay por nonce
  *         - Cooldown inmutable por perfil (REBALANCE_COOLDOWN)
  *         - Limite maximo de exposicion a Aave por perfil (MAX_AAVE_EXPOSURE_BPS)
  *         - High-Water Mark on-chain para impedir cobro de comisiones sin rendimiento real
+ *         - Proteccion contra inflation attack (_decimalsOffset) y Ownable2Step
+ *         - maxWithdraw/maxRedeem acotados a la liquidez real disponible en caja + Aave V3
  */
-abstract contract ArbiAgentBaseVault is ERC4626, Ownable, EIP712, ReentrancyGuard {
+abstract contract ArbiAgentBaseVault is ERC4626, Ownable2Step, EIP712, ReentrancyGuard {
     using ECDSA for bytes32;
+    using SafeERC20 for IERC20;
 
     // --- Direcciones clave ---
     address public aiAgent;
@@ -87,8 +91,7 @@ abstract contract ArbiAgentBaseVault is ERC4626, Ownable, EIP712, ReentrancyGuar
         MAX_AAVE_EXPOSURE_BPS = _maxAaveExposureBps;
         highWaterMarkPricePerShare = PRICE_SCALE;
 
-        bool approved = IERC20(address(assetToken)).approve(_aavePool, type(uint256).max);
-        require(approved, "Aprobacion inicial fallida");
+        IERC20(address(assetToken)).forceApprove(_aavePool, type(uint256).max);
     }
 
     function executeSignal(
@@ -129,6 +132,11 @@ abstract contract ArbiAgentBaseVault is ERC4626, Ownable, EIP712, ReentrancyGuar
                 newDeployed * MAX_BPS <= vaultTotalAssets * MAX_AAVE_EXPOSURE_BPS,
                 "Excede exposicion maxima en Aave"
             );
+        }
+
+        emit SignalExecuted(amountToSupply, amountToWithdraw, profitGenerated, nonce);
+
+        if (amountToSupply > 0) {
             aavePool.supply(asset(), amountToSupply, address(this), 0);
         }
 
@@ -136,8 +144,11 @@ abstract contract ArbiAgentBaseVault is ERC4626, Ownable, EIP712, ReentrancyGuar
             uint256 withdrawn = aavePool.withdraw(asset(), amountToWithdraw, address(this));
             require(withdrawn >= amountToWithdraw, "Retiro de Aave incompleto");
         }
+    }
 
-        emit SignalExecuted(amountToSupply, amountToWithdraw, profitGenerated, nonce);
+    /// @notice Offset virtual de 3 decimales para mitigar ERC-4626 inflation attack
+    function _decimalsOffset() internal pure override returns (uint8) {
+        return 3;
     }
 
     /// @notice Precio actual por share escalado a PRICE_SCALE (compatible con _decimalsOffset)
@@ -199,10 +210,32 @@ abstract contract ArbiAgentBaseVault is ERC4626, Ownable, EIP712, ReentrancyGuar
         emit AIAgentUpdated(_newAIAgent);
     }
 
+    // --- Contabilidad y Liquidez ERC-4626 ---
+
     function totalAssets() public view override returns (uint256) {
         uint256 liquid = IERC20(asset()).balanceOf(address(this));
         uint256 deployed = IERC20(aToken).balanceOf(address(this));
         return liquid + deployed;
+    }
+
+    /// @notice Liquidez realmente disponible para retiros inmediatos (caja del vault + liquidez en Aave V3)
+    function availableLiquidity() public view returns (uint256) {
+        uint256 liquid = IERC20(asset()).balanceOf(address(this));
+        uint256 deployed = IERC20(aToken).balanceOf(address(this));
+        uint256 aavePoolLiquidity = IERC20(asset()).balanceOf(aToken);
+        uint256 withdrawableFromAave = Math.min(deployed, aavePoolLiquidity);
+        return liquid + withdrawableFromAave;
+    }
+
+    function maxWithdraw(address shareOwner) public view override returns (uint256) {
+        uint256 ownerAssets = _convertToAssets(balanceOf(shareOwner), Math.Rounding.Floor);
+        return Math.min(ownerAssets, availableLiquidity());
+    }
+
+    function maxRedeem(address shareOwner) public view override returns (uint256) {
+        uint256 ownerShares = balanceOf(shareOwner);
+        uint256 liquidShares = _convertToShares(availableLiquidity(), Math.Rounding.Floor);
+        return Math.min(ownerShares, liquidShares);
     }
 
     function _withdraw(

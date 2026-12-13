@@ -7,7 +7,7 @@ import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
 
-// --- Mocks (nombres propios para no chocar con los de ArbiAgentVault.t.sol) ---
+// --- Mocks alineados a Aave V3 real (el aToken custodia el subyacente) ---
 
 contract ModeMockUSDC is ERC20 {
     constructor() ERC20("Mock USDC", "mUSDC") {
@@ -17,8 +17,11 @@ contract ModeMockUSDC is ERC20 {
 
 contract ModeMockAToken is ERC20 {
     address public pool;
+    IERC20 public underlying;
 
-    constructor() ERC20("Mock aToken", "maUSDC") {}
+    constructor(IERC20 _underlying) ERC20("Mock aToken", "maUSDC") {
+        underlying = _underlying;
+    }
 
     function setPool(address _pool) external {
         pool = _pool;
@@ -33,6 +36,11 @@ contract ModeMockAToken is ERC20 {
         require(msg.sender == pool, "solo el pool puede quemar");
         _burn(from, amount);
     }
+
+    function transferUnderlyingTo(address target, uint256 amount) external {
+        require(msg.sender == pool, "solo el pool puede transferir");
+        require(underlying.transfer(target, amount), "transferencia fallida");
+    }
 }
 
 contract ModeMockAavePool {
@@ -45,13 +53,13 @@ contract ModeMockAavePool {
     }
 
     function supply(address, uint256 amount, address onBehalfOf, uint16) external {
-        underlying.transferFrom(msg.sender, address(this), amount);
+        require(underlying.transferFrom(msg.sender, address(aToken), amount), "supply transfer fallido");
         aToken.mint(onBehalfOf, amount);
     }
 
     function withdraw(address, uint256 amount, address to) external returns (uint256) {
         aToken.burn(msg.sender, amount);
-        underlying.transfer(to, amount);
+        aToken.transferUnderlyingTo(to, amount);
         return amount;
     }
 }
@@ -99,7 +107,7 @@ abstract contract ModeVaultTestBase is Test {
 
         vm.startPrank(owner);
         asset = new ModeMockUSDC();
-        aToken = new ModeMockAToken();
+        aToken = new ModeMockAToken(IERC20(address(asset)));
         aavePool = new ModeMockAavePool(IERC20(address(asset)), aToken);
         aToken.setPool(address(aavePool));
         vm.stopPrank();
@@ -185,7 +193,6 @@ abstract contract ModeVaultTestBase is Test {
     function _checkWithdrawPullsFromAave(address vaultAddr) internal {
         _deposit(vaultAddr, 500 * 10 ** 18);
 
-        // Desplegamos el maximo permitido por el perfil de riesgo (60%, 80% o 95%)
         uint256 maxSupply = (500 * 10 ** 18 * IModeVault(vaultAddr).MAX_AAVE_EXPOSURE_BPS()) / 10000;
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _sign(vaultAddr, maxSupply, 0, 0, 1, deadline);
@@ -194,11 +201,10 @@ abstract contract ModeVaultTestBase is Test {
         assertEq(asset.balanceOf(vaultAddr), 500 * 10 ** 18 - maxSupply);
         assertEq(aToken.balanceOf(vaultAddr), maxSupply);
 
-        // El usuario retira 400 (supera la liquidez en caja en cualquier perfil -> jala el faltante de Aave)
         vm.prank(user);
         IERC4626(vaultAddr).withdraw(400 * 10 ** 18, user, user);
 
-        assertEq(asset.balanceOf(user), 900 * 10 ** 18); // 1000 - 500 + 400
+        assertEq(asset.balanceOf(user), 900 * 10 ** 18);
         assertEq(asset.balanceOf(vaultAddr), 0);
         assertEq(aToken.balanceOf(vaultAddr), 100 * 10 ** 18);
     }
@@ -225,7 +231,9 @@ abstract contract ModeVaultTestBase is Test {
     function _checkDepositAndMint(address vaultAddr) internal {
         _deposit(vaultAddr, 500 * 10 ** 18);
 
-        assertEq(IERC20(vaultAddr).balanceOf(user), 500 * 10 ** 18);
+        // Con _decimalsOffset() = 3, los shares tienen 21 decimales (factor 1000)
+        assertEq(IERC20Metadata(vaultAddr).decimals(), 21);
+        assertEq(IERC20(vaultAddr).balanceOf(user), 500 * 10 ** 21);
         assertEq(IERC4626(vaultAddr).totalAssets(), 500 * 10 ** 18);
     }
 
@@ -281,7 +289,6 @@ abstract contract ModeVaultTestBase is Test {
     function _checkPerformanceFeeCollection(address vaultAddr) internal {
         _deposit(vaultAddr, 1000 * 10 ** 18);
 
-        // Simulamos 100 de rendimiento real acumulado en el vault
         vm.prank(owner);
         asset.transfer(vaultAddr, 100 * 10 ** 18);
 

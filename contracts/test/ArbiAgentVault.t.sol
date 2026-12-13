@@ -6,7 +6,7 @@ import "../src/ArbiAgentVault.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
 
-// --- Mocks para simular el ecosistema Aave en tests locales ---
+// --- Mocks alineados a Aave V3 real (el aToken custodia el subyacente) ---
 
 contract MockUSDC is ERC20 {
     constructor() ERC20("Mock USDC", "mUSDC") {
@@ -16,8 +16,11 @@ contract MockUSDC is ERC20 {
 
 contract MockAToken is ERC20 {
     address public pool;
+    IERC20 public underlying;
 
-    constructor() ERC20("Mock aToken", "maUSDC") {}
+    constructor(IERC20 _underlying) ERC20("Mock aToken", "maUSDC") {
+        underlying = _underlying;
+    }
 
     function setPool(address _pool) external {
         pool = _pool;
@@ -32,9 +35,18 @@ contract MockAToken is ERC20 {
         require(msg.sender == pool, "solo el pool puede quemar");
         _burn(from, amount);
     }
+
+    function transferUnderlyingTo(address target, uint256 amount) external {
+        require(msg.sender == pool, "solo el pool puede transferir");
+        require(underlying.transfer(target, amount), "transferencia fallida");
+    }
+
+    /// @dev Helper de test para simular que otros usuarios pidieron prestado liquidez del pool
+    function simulateBorrow(address borrower, uint256 amount) external {
+        require(underlying.transfer(borrower, amount), "borrow simulado fallido");
+    }
 }
 
-// Implementa la misma interfaz IAavePool declarada en ArbiAgentBaseVault.sol
 contract MockAavePool is IAavePool {
     IERC20 public underlying;
     MockAToken public aToken;
@@ -45,13 +57,13 @@ contract MockAavePool is IAavePool {
     }
 
     function supply(address, uint256 amount, address onBehalfOf, uint16) external override {
-        underlying.transferFrom(msg.sender, address(this), amount);
+        require(underlying.transferFrom(msg.sender, address(aToken), amount), "supply transfer fallido");
         aToken.mint(onBehalfOf, amount);
     }
 
     function withdraw(address, uint256 amount, address to) external override returns (uint256) {
         aToken.burn(msg.sender, amount);
-        underlying.transfer(to, amount);
+        aToken.transferUnderlyingTo(to, amount);
         return amount;
     }
 }
@@ -77,7 +89,7 @@ contract ArbiAgentVaultTest is Test {
 
         vm.startPrank(owner);
         asset = new MockUSDC();
-        aToken = new MockAToken();
+        aToken = new MockAToken(IERC20(address(asset)));
         aavePool = new MockAavePool(IERC20(address(asset)), aToken);
         aToken.setPool(address(aavePool));
 
@@ -126,7 +138,9 @@ contract ArbiAgentVaultTest is Test {
         vault.deposit(500 * 10 ** 18, user);
         vm.stopPrank();
 
-        assertEq(vault.balanceOf(user), 500 * 10 ** 18);
+        // Con _decimalsOffset() = 3, los shares tienen 21 decimales (factor 1000)
+        assertEq(vault.decimals(), 21);
+        assertEq(vault.balanceOf(user), 500 * 10 ** 21);
         assertEq(vault.totalAssets(), 500 * 10 ** 18);
     }
 
@@ -230,7 +244,7 @@ contract ArbiAgentVaultTest is Test {
         vm.prank(user);
         vault.withdraw(400 * 10 ** 18, user, user);
 
-        assertEq(asset.balanceOf(user), 900 * 10 ** 18); // 1000 - 500 + 400
+        assertEq(asset.balanceOf(user), 900 * 10 ** 18);
         assertEq(IERC20(address(asset)).balanceOf(address(vault)), 0);
         assertEq(aToken.balanceOf(address(vault)), 100 * 10 ** 18);
     }
@@ -283,7 +297,6 @@ contract ArbiAgentVaultTest is Test {
         vault.deposit(1000 * 10 ** 18, user);
         vm.stopPrank();
 
-        // Simulamos 100 de rendimiento real en el vault
         vm.prank(owner);
         asset.transfer(address(vault), 100 * 10 ** 18);
 
@@ -297,7 +310,7 @@ contract ArbiAgentVaultTest is Test {
         assertEq(vault.highWaterMarkPricePerShare(), 11 * 10 ** 17);
     }
 
-    // --- Nuevos tests de regresion de seguridad (Etapa 1) ---
+    // --- Tests de regresion de seguridad (13 y 14 dic) ---
 
     function test_RevertOnReportedProfitExceedsRealYield() public {
         vm.startPrank(user);
@@ -325,7 +338,6 @@ contract ArbiAgentVaultTest is Test {
         bytes memory sig1 = _signSignal(0, 0, 100 * 10 ** 18, 1, deadline1);
         vault.executeSignal(0, 0, 100 * 10 ** 18, 1, deadline1, sig1);
 
-        // Pasado el cooldown, sin nuevo yield real, no debe poder cobrar fee otra vez
         vm.warp(block.timestamp + 8 hours);
         uint256 deadline2 = block.timestamp + 1 hours;
         bytes memory sig2 = _signSignal(0, 0, 1 * 10 ** 18, 2, deadline2);
@@ -340,7 +352,6 @@ contract ArbiAgentVaultTest is Test {
         vault.deposit(500 * 10 ** 18, user);
         vm.stopPrank();
 
-        // Moderado tiene tope de 80% (400 de 500); intentar 401 debe revertir
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _signSignal(401 * 10 ** 18, 0, 0, 1, deadline);
 
@@ -359,5 +370,77 @@ contract ArbiAgentVaultTest is Test {
 
         vm.expectRevert("No puede suministrar y retirar a la vez");
         vault.executeSignal(100 * 10 ** 18, 50 * 10 ** 18, 0, 1, deadline, sig);
+    }
+
+    function test_Ownable2StepRequiresAcceptance() public {
+        address newOwner = address(0xBEEF);
+
+        vm.prank(owner);
+        vault.transferOwnership(newOwner);
+
+        // Aun no cambia el owner hasta que newOwner acepte
+        assertEq(vault.owner(), owner);
+        assertEq(vault.pendingOwner(), newOwner);
+
+        vm.prank(newOwner);
+        vault.acceptOwnership();
+
+        assertEq(vault.owner(), newOwner);
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
+    function test_MaxWithdrawAndMaxRedeemCapToAaveLiquidity() public {
+        vm.startPrank(user);
+        asset.approve(address(vault), 500 * 10 ** 18);
+        vault.deposit(500 * 10 ** 18, user);
+        vm.stopPrank();
+
+        // 400 a Aave, 100 liquidos en caja
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _signSignal(400 * 10 ** 18, 0, 0, 1, deadline);
+        vault.executeSignal(400 * 10 ** 18, 0, 0, 1, deadline, sig);
+
+        // Simulamos que otros prestatarios toman 250 del pool -> quedan 150 en Aave + 100 en caja = 250
+        aToken.simulateBorrow(address(0xCAFE), 250 * 10 ** 18);
+
+        assertEq(vault.availableLiquidity(), 250 * 10 ** 18);
+        assertEq(vault.maxWithdraw(user), 250 * 10 ** 18);
+        assertEq(vault.maxRedeem(user), vault.convertToShares(250 * 10 ** 18));
+
+        // Intentar retirar mas de la liquidez disponible revierte con ERC4626ExceededMaxWithdraw
+        vm.prank(user);
+        vm.expectRevert();
+        vault.withdraw(300 * 10 ** 18, user, user);
+    }
+
+    function test_DecimalsOffsetMitigatesInflationAttack() public {
+        address attacker = address(0xBAD1);
+        address victim = address(0x600D);
+
+        vm.startPrank(owner);
+        asset.transfer(attacker, 10_001 * 10 ** 18);
+        asset.transfer(victim, 1_000 * 10 ** 18);
+        vm.stopPrank();
+
+        // Atacante deposita 1 wei y dona 10_000 tokens directamente al vault
+        vm.startPrank(attacker);
+        asset.approve(address(vault), 1);
+        vault.deposit(1, attacker);
+        asset.transfer(address(vault), 10_000 * 10 ** 18);
+        vm.stopPrank();
+
+        // Victima deposita 1_000 tokens y recibe shares proporcionales (no 0)
+        vm.startPrank(victim);
+        asset.approve(address(vault), 1_000 * 10 ** 18);
+        uint256 victimShares = vault.deposit(1_000 * 10 ** 18, victim);
+        vm.stopPrank();
+
+        assertGt(victimShares, 0);
+        // Con offset 3 frente a una donacion 10x, la victima conserva >99.5%
+        // y el atacante pierde ~50% de su capital en las virtual shares (ataque inviable)
+        uint256 victimRedeemable = vault.previewRedeem(victimShares);
+        uint256 attackerRedeemable = vault.previewRedeem(vault.balanceOf(attacker));
+        assertGe(victimRedeemable, 995 * 10 ** 18);
+        assertLt(attackerRedeemable, 5_100 * 10 ** 18);
     }
 }
