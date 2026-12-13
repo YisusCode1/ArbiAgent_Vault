@@ -35,7 +35,6 @@ contract ModeMockAToken is ERC20 {
     }
 }
 
-// Misma interfaz de funciones que usan los vaults (supply y withdraw)
 contract ModeMockAavePool {
     IERC20 public underlying;
     ModeMockAToken public aToken;
@@ -57,7 +56,6 @@ contract ModeMockAavePool {
     }
 }
 
-// Lo que los vaults tienen en comun, para usar los mismos helpers con cada uno
 interface IModeVault {
     function executeSignal(
         uint256 amountToSupply,
@@ -68,6 +66,8 @@ interface IModeVault {
         bytes calldata signature
     ) external;
     function REBALANCE_COOLDOWN() external view returns (uint256);
+    function MAX_AAVE_EXPOSURE_BPS() external view returns (uint256);
+    function highWaterMarkPricePerShare() external view returns (uint256);
     function lastExecutionTime() external view returns (uint256);
     function setPerformanceFee(uint256 newFee) external;
     function setTreasury(address newTreasury) external;
@@ -77,9 +77,6 @@ interface IModeVault {
     function aiAgent() external view returns (address);
 }
 
-/// @dev Base compartida por los tests de los vaults conservador y agresivo:
-///      mocks, firma EIP-712 y los escenarios que se repiten en cada modo.
-///      No contiene tests; cada archivo de modo la hereda.
 abstract contract ModeVaultTestBase is Test {
     ModeMockUSDC public asset;
     ModeMockAToken public aToken;
@@ -97,7 +94,6 @@ abstract contract ModeVaultTestBase is Test {
 
     string constant COOLDOWN_MSG = "Cooldown activo: espera antes de rebalancear de nuevo";
 
-    /// @dev Despliega los mocks de USDC, aToken y Pool de Aave.
     function _deployMocks() internal {
         aiAgent = vm.addr(aiAgentPrivateKey);
 
@@ -109,17 +105,11 @@ abstract contract ModeVaultTestBase is Test {
         vm.stopPrank();
     }
 
-    /// @dev Le da 1000 tokens al usuario de prueba.
     function _fundUser() internal {
         vm.prank(owner);
         asset.transfer(user, 1_000 * 10 ** 18);
     }
 
-    // ---------------------------------------------------------------
-    // Helpers
-    // ---------------------------------------------------------------
-
-    /// @dev Firma EIP-712 como lo haria el backend, dirigida a un vault concreto.
     function _signWithKey(
         uint256 privateKey,
         address vaultAddr,
@@ -166,34 +156,25 @@ abstract contract ModeVaultTestBase is Test {
         vm.stopPrank();
     }
 
-    // ---------------------------------------------------------------
-    // Escenarios compartidos (se ejecutan para cada modo)
-    // ---------------------------------------------------------------
-
     function _checkCooldown(address vaultAddr, uint256 cooldown) internal {
         IModeVault v = IModeVault(vaultAddr);
         _deposit(vaultAddr, 500 * 10 ** 18);
 
-        // Primera senal: no hay cooldown previo
         uint256 deadline1 = block.timestamp + 1 hours;
         bytes memory sig1 = _sign(vaultAddr, 100 * 10 ** 18, 0, 0, 1, deadline1);
         v.executeSignal(100 * 10 ** 18, 0, 0, 1, deadline1, sig1);
         assertEq(v.lastExecutionTime(), block.timestamp);
 
-        // Deadline amplio para que la firma siga valida durante todo el warp
         uint256 deadline2 = block.timestamp + cooldown + 1 hours;
         bytes memory sig2 = _sign(vaultAddr, 50 * 10 ** 18, 0, 0, 2, deadline2);
 
-        // Inmediatamente despues: bloqueado
         vm.expectRevert(bytes(COOLDOWN_MSG));
         v.executeSignal(50 * 10 ** 18, 0, 0, 2, deadline2, sig2);
 
-        // Un segundo antes de terminar el cooldown: sigue bloqueado
         vm.warp(block.timestamp + cooldown - 1);
         vm.expectRevert(bytes(COOLDOWN_MSG));
         v.executeSignal(50 * 10 ** 18, 0, 0, 2, deadline2, sig2);
 
-        // Cooldown completo: pasa
         vm.warp(block.timestamp + 1);
         v.executeSignal(50 * 10 ** 18, 0, 0, 2, deadline2, sig2);
 
@@ -204,20 +185,22 @@ abstract contract ModeVaultTestBase is Test {
     function _checkWithdrawPullsFromAave(address vaultAddr) internal {
         _deposit(vaultAddr, 500 * 10 ** 18);
 
-        // La IA manda todo a Aave: el vault se queda sin liquidez propia
+        // Desplegamos el maximo permitido por el perfil de riesgo (60%, 80% o 95%)
+        uint256 maxSupply = (500 * 10 ** 18 * IModeVault(vaultAddr).MAX_AAVE_EXPOSURE_BPS()) / 10000;
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory sig = _sign(vaultAddr, 500 * 10 ** 18, 0, 0, 1, deadline);
-        IModeVault(vaultAddr).executeSignal(500 * 10 ** 18, 0, 0, 1, deadline, sig);
+        bytes memory sig = _sign(vaultAddr, maxSupply, 0, 0, 1, deadline);
+        IModeVault(vaultAddr).executeSignal(maxSupply, 0, 0, 1, deadline, sig);
 
-        assertEq(asset.balanceOf(vaultAddr), 0);
-        assertEq(aToken.balanceOf(vaultAddr), 500 * 10 ** 18);
+        assertEq(asset.balanceOf(vaultAddr), 500 * 10 ** 18 - maxSupply);
+        assertEq(aToken.balanceOf(vaultAddr), maxSupply);
 
-        // El usuario retira: el vault recupera la liquidez de Aave
+        // El usuario retira 400 (supera la liquidez en caja en cualquier perfil -> jala el faltante de Aave)
         vm.prank(user);
-        IERC4626(vaultAddr).withdraw(200 * 10 ** 18, user, user);
+        IERC4626(vaultAddr).withdraw(400 * 10 ** 18, user, user);
 
-        assertEq(asset.balanceOf(user), 700 * 10 ** 18); // 1000 - 500 depositados + 200 retirados
-        assertEq(aToken.balanceOf(vaultAddr), 300 * 10 ** 18);
+        assertEq(asset.balanceOf(user), 900 * 10 ** 18); // 1000 - 500 + 400
+        assertEq(asset.balanceOf(vaultAddr), 0);
+        assertEq(aToken.balanceOf(vaultAddr), 100 * 10 ** 18);
     }
 
     function _checkInvalidSigner(address vaultAddr) internal {
@@ -254,7 +237,7 @@ abstract contract ModeVaultTestBase is Test {
         IModeVault(vaultAddr).executeSignal(300 * 10 ** 18, 0, 0, 1, deadline, sig);
 
         assertEq(aToken.balanceOf(vaultAddr), 300 * 10 ** 18);
-        assertEq(IERC4626(vaultAddr).totalAssets(), 500 * 10 ** 18); // liquido + depositado en Aave
+        assertEq(IERC4626(vaultAddr).totalAssets(), 500 * 10 ** 18);
     }
 
     function _checkNonOwnerSetPerformanceFee(address vaultAddr) internal {
@@ -298,11 +281,17 @@ abstract contract ModeVaultTestBase is Test {
     function _checkPerformanceFeeCollection(address vaultAddr) internal {
         _deposit(vaultAddr, 1000 * 10 ** 18);
 
+        // Simulamos 100 de rendimiento real acumulado en el vault
+        vm.prank(owner);
+        asset.transfer(vaultAddr, 100 * 10 ** 18);
+
+        uint256 expectedFeeShares = IERC4626(vaultAddr).convertToShares(10 * 10 ** 18);
+
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _sign(vaultAddr, 0, 0, 100 * 10 ** 18, 1, deadline);
         IModeVault(vaultAddr).executeSignal(0, 0, 100 * 10 ** 18, 1, deadline, sig);
 
-        // Comision de 10% sobre 100 = 10, convertida a shares (ratio 1:1 aqui)
-        assertEq(IERC20(vaultAddr).balanceOf(treasury), 10 * 10 ** 18);
+        assertEq(IERC20(vaultAddr).balanceOf(treasury), expectedFeeShares);
+        assertEq(IModeVault(vaultAddr).highWaterMarkPricePerShare(), 11 * 10 ** 17);
     }
 }

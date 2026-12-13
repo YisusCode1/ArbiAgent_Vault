@@ -34,7 +34,7 @@ contract MockAToken is ERC20 {
     }
 }
 
-// Implementa la misma interfaz IAavePool declarada en ArbiAgentVault.sol
+// Implementa la misma interfaz IAavePool declarada en ArbiAgentBaseVault.sol
 contract MockAavePool is IAavePool {
     IERC20 public underlying;
     MockAToken public aToken;
@@ -63,12 +63,11 @@ contract ArbiAgentVaultTest is Test {
     MockAavePool public aavePool;
 
     address public owner = address(1);
-    uint256 public aiAgentPrivateKey = 0xA11CE; // clave privada de prueba
-    address public aiAgent;                      // se deriva de la clave arriba
+    uint256 public aiAgentPrivateKey = 0xA11CE;
+    address public aiAgent;
     address public treasury = address(3);
     address public user = address(4);
 
-    // Debe ser EXACTAMENTE igual al TYPEHASH definido en el contrato
     bytes32 constant SIGNAL_TYPEHASH = keccak256(
         "RebalanceSignal(uint256 amountToSupply,uint256 amountToWithdraw,uint256 profitGenerated,uint256 nonce,uint256 deadline)"
     );
@@ -94,9 +93,6 @@ contract ArbiAgentVaultTest is Test {
         vm.stopPrank();
     }
 
-    /// @dev Simula lo que haria el backend en Python: firma la senal con la
-    ///      clave privada del agente de IA, siguiendo el mismo esquema EIP-712
-    ///      que usa el contrato.
     function _signSignal(
         uint256 amountToSupply,
         uint256 amountToWithdraw,
@@ -143,11 +139,10 @@ contract ArbiAgentVaultTest is Test {
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _signSignal(300 * 10 ** 18, 0, 0, 1, deadline);
 
-        // Cualquiera puede enviar la transaccion; lo que autoriza es la firma
         vault.executeSignal(300 * 10 ** 18, 0, 0, 1, deadline, sig);
 
         assertEq(aToken.balanceOf(address(vault)), 300 * 10 ** 18);
-        assertEq(vault.totalAssets(), 500 * 10 ** 18); // liquido + depositado en Aave
+        assertEq(vault.totalAssets(), 500 * 10 ** 18);
     }
 
     function test_RevertOnInvalidSigner() public {
@@ -197,53 +192,47 @@ contract ArbiAgentVaultTest is Test {
         uint256 deadline1 = block.timestamp + 1 hours;
         bytes memory sig1 = _signSignal(100 * 10 ** 18, 0, 0, 1, deadline1);
 
-        // Primera señal: se ejecuta sin problema (no hay cooldown previo)
         vault.executeSignal(100 * 10 ** 18, 0, 0, 1, deadline1, sig1);
         assertEq(vault.lastExecutionTime(), block.timestamp);
 
-        // Deadline con margen amplio (9h) para que siga valida durante todo el warp de 8h
         uint256 deadline2 = block.timestamp + 9 hours;
         bytes memory sig2 = _signSignal(50 * 10 ** 18, 0, 0, 2, deadline2);
 
-        // Segunda señal INMEDIATAMENTE despues, sin avanzar el tiempo -> debe revertir por cooldown
         vm.expectRevert("Cooldown activo: espera antes de rebalancear de nuevo");
         vault.executeSignal(50 * 10 ** 18, 0, 0, 2, deadline2, sig2);
 
-        // Avanzamos el tiempo justo antes de que termine el cooldown (8h - 1s) -> sigue bloqueado
         vm.warp(block.timestamp + 8 hours - 1);
         vm.expectRevert("Cooldown activo: espera antes de rebalancear de nuevo");
         vault.executeSignal(50 * 10 ** 18, 0, 0, 2, deadline2, sig2);
 
-        // Avanzamos 1 segundo mas (ya pasaron las 8h completas) -> ahora si pasa
         vm.warp(block.timestamp + 1);
         vault.executeSignal(50 * 10 ** 18, 0, 0, 2, deadline2, sig2);
 
-        assertEq(aToken.balanceOf(address(vault)), 150 * 10 ** 18); // 100 + 50
+        assertEq(aToken.balanceOf(address(vault)), 150 * 10 ** 18);
         assertEq(vault.lastExecutionTime(), block.timestamp);
     }
-    
 
     function test_WithdrawPullsLiquidityFromAave() public {
-        // El usuario deposita 500
         vm.startPrank(user);
         asset.approve(address(vault), 500 * 10 ** 18);
         vault.deposit(500 * 10 ** 18, user);
         vm.stopPrank();
 
-        // La IA manda TODO a Aave, el vault se queda sin liquidez propia
+        // Modo Moderado permite hasta 80% en Aave (400 de 500)
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory sig = _signSignal(500 * 10 ** 18, 0, 0, 1, deadline);
-        vault.executeSignal(500 * 10 ** 18, 0, 0, 1, deadline, sig);
+        bytes memory sig = _signSignal(400 * 10 ** 18, 0, 0, 1, deadline);
+        vault.executeSignal(400 * 10 ** 18, 0, 0, 1, deadline, sig);
 
-        assertEq(IERC20(address(asset)).balanceOf(address(vault)), 0);
-        assertEq(aToken.balanceOf(address(vault)), 500 * 10 ** 18);
+        assertEq(IERC20(address(asset)).balanceOf(address(vault)), 100 * 10 ** 18);
+        assertEq(aToken.balanceOf(address(vault)), 400 * 10 ** 18);
 
-        // El usuario retira: sin el fix, esto revertiria por falta de liquidez
+        // El usuario retira 400 (supera los 100 liquidos -> debe jalar 300 de Aave)
         vm.prank(user);
-        vault.withdraw(200 * 10 ** 18, user, user);
+        vault.withdraw(400 * 10 ** 18, user, user);
 
-        assertEq(asset.balanceOf(user), 700 * 10 ** 18); // 500 iniciales - 500 depositados + 200 retirados
-        assertEq(aToken.balanceOf(address(vault)), 300 * 10 ** 18); // 500 - 200 recuperados de Aave
+        assertEq(asset.balanceOf(user), 900 * 10 ** 18); // 1000 - 500 + 400
+        assertEq(IERC20(address(asset)).balanceOf(address(vault)), 0);
+        assertEq(aToken.balanceOf(address(vault)), 100 * 10 ** 18);
     }
 
     function test_RevertOnNonOwnerSetPerformanceFee() public {
@@ -294,11 +283,81 @@ contract ArbiAgentVaultTest is Test {
         vault.deposit(1000 * 10 ** 18, user);
         vm.stopPrank();
 
+        // Simulamos 100 de rendimiento real en el vault
+        vm.prank(owner);
+        asset.transfer(address(vault), 100 * 10 ** 18);
+
+        uint256 expectedFeeShares = vault.convertToShares(10 * 10 ** 18);
+
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _signSignal(0, 0, 100 * 10 ** 18, 1, deadline);
         vault.executeSignal(0, 0, 100 * 10 ** 18, 1, deadline, sig);
 
-        // Fee de 10% de 100 = 10 USDC, convertido a shares (ratio 1:1 aqui)
-        assertEq(vault.balanceOf(treasury), 10 * 10 ** 18);
+        assertEq(vault.balanceOf(treasury), expectedFeeShares);
+        assertEq(vault.highWaterMarkPricePerShare(), 11 * 10 ** 17);
+    }
+
+    // --- Nuevos tests de regresion de seguridad (Etapa 1) ---
+
+    function test_RevertOnReportedProfitExceedsRealYield() public {
+        vm.startPrank(user);
+        asset.approve(address(vault), 1000 * 10 ** 18);
+        vault.deposit(1000 * 10 ** 18, user);
+        vm.stopPrank();
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _signSignal(0, 0, 100 * 10 ** 18, 1, deadline);
+
+        vm.expectRevert("Ganancia reportada excede rendimiento real");
+        vault.executeSignal(0, 0, 100 * 10 ** 18, 1, deadline, sig);
+    }
+
+    function test_RevertOnDoublePerformanceFeeWithoutNewYield() public {
+        vm.startPrank(user);
+        asset.approve(address(vault), 1000 * 10 ** 18);
+        vault.deposit(1000 * 10 ** 18, user);
+        vm.stopPrank();
+
+        vm.prank(owner);
+        asset.transfer(address(vault), 100 * 10 ** 18);
+
+        uint256 deadline1 = block.timestamp + 1 hours;
+        bytes memory sig1 = _signSignal(0, 0, 100 * 10 ** 18, 1, deadline1);
+        vault.executeSignal(0, 0, 100 * 10 ** 18, 1, deadline1, sig1);
+
+        // Pasado el cooldown, sin nuevo yield real, no debe poder cobrar fee otra vez
+        vm.warp(block.timestamp + 8 hours);
+        uint256 deadline2 = block.timestamp + 1 hours;
+        bytes memory sig2 = _signSignal(0, 0, 1 * 10 ** 18, 2, deadline2);
+
+        vm.expectRevert("Ganancia reportada excede rendimiento real");
+        vault.executeSignal(0, 0, 1 * 10 ** 18, 2, deadline2, sig2);
+    }
+
+    function test_RevertOnExceedingMaxAaveExposure() public {
+        vm.startPrank(user);
+        asset.approve(address(vault), 500 * 10 ** 18);
+        vault.deposit(500 * 10 ** 18, user);
+        vm.stopPrank();
+
+        // Moderado tiene tope de 80% (400 de 500); intentar 401 debe revertir
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _signSignal(401 * 10 ** 18, 0, 0, 1, deadline);
+
+        vm.expectRevert("Excede exposicion maxima en Aave");
+        vault.executeSignal(401 * 10 ** 18, 0, 0, 1, deadline, sig);
+    }
+
+    function test_RevertOnSimultaneousSupplyAndWithdraw() public {
+        vm.startPrank(user);
+        asset.approve(address(vault), 500 * 10 ** 18);
+        vault.deposit(500 * 10 ** 18, user);
+        vm.stopPrank();
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _signSignal(100 * 10 ** 18, 50 * 10 ** 18, 0, 1, deadline);
+
+        vm.expectRevert("No puede suministrar y retirar a la vez");
+        vault.executeSignal(100 * 10 ** 18, 50 * 10 ** 18, 0, 1, deadline, sig);
     }
 }
