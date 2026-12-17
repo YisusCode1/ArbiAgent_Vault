@@ -72,4 +72,32 @@ contract ArbiAgentAggressiveVaultTest is ModeVaultTestBase {
     function test_PerformanceFeeCollection() public {
         _checkPerformanceFeeCollection(address(vault));
     }
+
+    function test_RevertOnReportedProfitExceedsRealYield() public {
+        _checkRevertOnReportedProfitExceedsRealYield(address(vault));
+    }
+
+    function test_RevertOnDoublePerformanceFeeWithoutNewYield() public {
+        _checkRevertOnDoublePerformanceFeeWithoutNewYield(address(vault));
+    }
+
+    function test_RevertOnExceedingMaxAaveExposure() public {
+        _checkRevertOnExceedingMaxAaveExposure(address(vault));
+    }
+
+    function test_RevertOnSimultaneousSupplyAndWithdraw() public {
+        _checkRevertOnSimultaneousSupplyAndWithdraw(address(vault));
+    }
+
+    function test_Ownable2StepRequiresAcceptance() public {
+        _checkOwnable2StepRequiresAcceptance(address(vault));
+    }
+
+    function test_MaxWithdrawAndMaxRedeemCapToAaveLiquidity() public {
+        _checkMaxWithdrawAndMaxRedeemCapToAaveLiquidity(address(vault));
+    }
+
+    function test_DecimalsOffsetMitigatesInflationAttack() public {
+        _checkDecimalsOffsetMitigatesInflationAttack(address(vault));
+    }
 }
