@@ -56,7 +56,12 @@ export async function depositForBurn(
   const server = new rpc.Server(STELLAR_RPC_URL);
   const source = await server.getAccount(stellarSender);
   const bridge = new Contract(bridgeContractId);
-  const amountBaseUnits = BigInt(Math.round(parseFloat(amountUsdc) * 1e7));
+  const normalizedAmount = amountUsdc.trim();
+  if (!/^\d+(\.\d{1,7})?$/.test(normalizedAmount)) {
+    throw new Error('Monto USDC invalido (usa hasta 7 decimales).');
+  }
+  const [whole, frac = ''] = normalizedAmount.split('.');
+  const amountBaseUnits = BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, '0'));
 
   if (amountBaseUnits <= 0n) throw new Error('El monto USDC debe ser mayor que cero.');
 
@@ -108,8 +113,12 @@ export async function depositForBurn(
     throw new Error('Stellar rechazo la transaccion deposit_for_burn.');
   }
 
+  const MAX_POLL_ATTEMPTS = 30;
   let transactionResult: any = await server.getTransaction(sendResult.hash);
-  while (transactionResult.status === 'NOT_FOUND') {
+  for (let attempt = 1; transactionResult.status === 'NOT_FOUND'; attempt += 1) {
+    if (attempt >= MAX_POLL_ATTEMPTS) {
+      throw new Error('Timeout esperando confirmacion de la transaccion en Stellar.');
+    }
     await new Promise((resolve) => window.setTimeout(resolve, 2000));
     transactionResult = await server.getTransaction(sendResult.hash);
   }
