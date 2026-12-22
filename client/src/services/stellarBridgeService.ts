@@ -8,6 +8,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { ethers } from "ethers";
+import { fetchCctpAttestation } from "./cctpRelayerService";
 
 const STELLAR_RPC_URL = import.meta.env.VITE_STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 const NETWORK_PASSPHRASE = import.meta.env.VITE_STELLAR_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
@@ -15,7 +16,6 @@ const BRIDGE_CONTRACT_ID = import.meta.env.VITE_BRIDGE_CONTRACT_ID || "CDBHTZKAH
 const TOKEN_MESSENGER_ID = import.meta.env.VITE_STELLAR_TOKEN_MESSENGER_ID || "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP";
 const USDC_CONTRACT_ID = import.meta.env.VITE_STELLAR_USDC_CONTRACT_ID || "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 const ARBITRUM_DOMAIN_ID = Number(import.meta.env.VITE_ARBITRUM_DOMAIN_ID || 3);
-const IRIS_API_URL = import.meta.env.VITE_CIRCLE_IRIS_API_URL || "https://iris-api-sandbox.circle.com";
 const ARBITRUM_MESSAGE_TRANSMITTER = import.meta.env.VITE_ARBITRUM_MESSAGE_TRANSMITTER || "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275";
 const STELLAR_SNAP_ID = "npm:stellar-snap";
 
@@ -148,21 +148,16 @@ export async function buildAndSubmitBridgeTx(
 }
 
 export async function pollCircleAttestation(
-  messageHash: string,
-  maxRetries = 3,
-  intervalMs = 2000
-): Promise<{ status: "complete" | "pending_mock"; attestation: string }> {
-  for (let i = 1; i <= maxRetries; i++) {
-    const res = await fetch(`${IRIS_API_URL}/attestations/${messageHash}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.status === "complete" && data.attestation && data.attestation !== "PENDING") {
-        return { status: "complete", attestation: data.attestation };
-      }
-    }
-    if (i < maxRetries) await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return { status: "pending_mock", attestation: "0x" };
+  txHash: string,
+  maxRetries = 36,
+  intervalMs = 5000
+): Promise<{
+  status: "complete" | "pending" | "error";
+  attestation: string;
+  message: string;
+  messageHash: string;
+}> {
+  return fetchCctpAttestation(txHash, maxRetries, intervalMs);
 }
 
 export async function claimUsdcOnArbitrum(
