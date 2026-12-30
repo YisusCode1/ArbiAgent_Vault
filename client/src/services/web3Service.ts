@@ -217,7 +217,7 @@ export class Web3Service {
         const assets = await vaultContract.convertToAssets(shares);
 
         return {
-          shares: ethers.formatUnits(shares, 6),
+          shares: ethers.formatUnits(shares, 9),
           assets: ethers.formatUnits(assets, 6)
         };
       }
@@ -363,13 +363,13 @@ export class Web3Service {
         
         if (type === 'DEPOSIT') {
           amountUsdc = ethers.formatUnits(log.args[2], 6);
-          amountShares = ethers.formatUnits(log.args[3], 6);
+          amountShares = ethers.formatUnits(log.args[3], 9);
           description = 'USDC deposit to the vault';
           detail = `Received ~${parseFloat(amountShares).toFixed(4)} aaUSDC shares`;
           typeBadge = 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30';
         } else {
           amountUsdc = ethers.formatUnits(log.args[3], 6);
-          amountShares = ethers.formatUnits(log.args[4], 6);
+          amountShares = ethers.formatUnits(log.args[4], 9);
           description = 'USDC withdrawal from the vault';
           detail = `Burned ${parseFloat(amountShares).toFixed(4)} aaUSDC shares`;
           typeBadge = 'bg-rose-500/10 text-rose-400 border-rose-500/30';
