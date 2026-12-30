@@ -8,6 +8,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { ethers } from "ethers";
+import { fetchCctpAttestation } from "./cctpRelayerService";
 
 const STELLAR_RPC_URL = import.meta.env.VITE_STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 const NETWORK_PASSPHRASE = import.meta.env.VITE_STELLAR_NETWORK_PASSPHRASE || "Test SDF Network ; September 2015";
@@ -15,7 +16,6 @@ const BRIDGE_CONTRACT_ID = import.meta.env.VITE_BRIDGE_CONTRACT_ID || "CDBHTZKAH
 const TOKEN_MESSENGER_ID = import.meta.env.VITE_STELLAR_TOKEN_MESSENGER_ID || "CDNG7HXAPBWICI2E3AUBP3YZWZELJLYSB6F5CC7WLDTLTHVM74SLRTHP";
 const USDC_CONTRACT_ID = import.meta.env.VITE_STELLAR_USDC_CONTRACT_ID || "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 const ARBITRUM_DOMAIN_ID = Number(import.meta.env.VITE_ARBITRUM_DOMAIN_ID || 3);
-const IRIS_API_URL = import.meta.env.VITE_CIRCLE_IRIS_API_URL || "https://iris-api-sandbox.circle.com";
 const ARBITRUM_MESSAGE_TRANSMITTER = import.meta.env.VITE_ARBITRUM_MESSAGE_TRANSMITTER || "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275";
 const STELLAR_SNAP_ID = "npm:stellar-snap";
 
@@ -90,7 +90,12 @@ export async function buildAndSubmitBridgeTx(
   const server = new rpc.Server(STELLAR_RPC_URL);
   const source = await server.getAccount(stellarSender);
   const bridge = new Contract(BRIDGE_CONTRACT_ID);
-  const amountStroops = BigInt(Math.round(parseFloat(amountUsdc) * 1e7));
+  const normalizedAmount = amountUsdc.trim();
+  if (!/^\d+(\.\d{1,7})?$/.test(normalizedAmount)) {
+    throw new Error("Monto USDC invalido (usa hasta 7 decimales).");
+  }
+  const amountStroops = ethers.parseUnits(normalizedAmount, 7);
+  if (amountStroops <= 0n) throw new Error("El monto USDC debe ser mayor que cero.");
   const recipientBytes = evmAddressToBytes32(evmRecipient);
 
   const tx = new TransactionBuilder(source, { fee: "100000", networkPassphrase: NETWORK_PASSPHRASE })
@@ -126,8 +131,12 @@ export async function buildAndSubmitBridgeTx(
   const sendRes = await server.sendTransaction(signedTx);
   if (sendRes.status === "ERROR") throw new Error("Error al enviar TX a Stellar Testnet.");
 
+  const MAX_POLL_ATTEMPTS = 30;
   let txRes: any = await server.getTransaction(sendRes.hash);
-  while (txRes.status === "NOT_FOUND") {
+  for (let attempt = 1; txRes.status === "NOT_FOUND"; attempt += 1) {
+    if (attempt >= MAX_POLL_ATTEMPTS) {
+      throw new Error("Timeout esperando confirmacion de la transaccion en Stellar.");
+    }
     await new Promise((r) => setTimeout(r, 2000));
     txRes = await server.getTransaction(sendRes.hash);
   }
@@ -139,21 +148,16 @@ export async function buildAndSubmitBridgeTx(
 }
 
 export async function pollCircleAttestation(
-  messageHash: string,
-  maxRetries = 3,
-  intervalMs = 2000
-): Promise<{ status: "complete" | "pending_mock"; attestation: string }> {
-  for (let i = 1; i <= maxRetries; i++) {
-    const res = await fetch(`${IRIS_API_URL}/attestations/${messageHash}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.status === "complete" && data.attestation && data.attestation !== "PENDING") {
-        return { status: "complete", attestation: data.attestation };
-      }
-    }
-    if (i < maxRetries) await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return { status: "pending_mock", attestation: "0x" };
+  txHash: string,
+  maxRetries = 36,
+  intervalMs = 5000
+): Promise<{
+  status: "complete" | "pending" | "error";
+  attestation: string;
+  message: string;
+  messageHash: string;
+}> {
+  return fetchCctpAttestation(txHash, maxRetries, intervalMs);
 }
 
 export async function claimUsdcOnArbitrum(
@@ -162,7 +166,15 @@ export async function claimUsdcOnArbitrum(
 ): Promise<{ arbitrumTxHash: string | null; verifiedDomain: number }> {
   const eth = (window as any).ethereum;
   if (!eth) throw new Error("MetaMask no disponible para Arbitrum.");
+  if (!attestationHex || attestationHex === "0x") {
+    throw new Error("Attestation de Circle faltante o vacia.");
+  }
   const provider = new ethers.BrowserProvider(eth);
+  const network = await provider.getNetwork();
+  const expectedChainId = BigInt(import.meta.env.VITE_ARBITRUM_CHAIN_ID || 421614);
+  if (network.chainId !== expectedChainId) {
+    throw new Error(`Red incorrecta: cambia MetaMask a Arbitrum (chainId ${expectedChainId.toString()}).`);
+  }
   const signer = await provider.getSigner();
   const abi = [
     "function localDomain() view returns (uint32)",
@@ -171,7 +183,7 @@ export async function claimUsdcOnArbitrum(
   const transmitter = new ethers.Contract(ARBITRUM_MESSAGE_TRANSMITTER, abi, signer);
   const domain = Number(await transmitter.localDomain());
 
-  if (attestationHex && attestationHex !== "0x") {
+  {
     const feeData = await provider.getFeeData();
     const floor = ethers.parseUnits("0.1", "gwei");
     const estimatedMax = (feeData.maxFeePerGas ?? feeData.gasPrice ?? floor) * 2n;
